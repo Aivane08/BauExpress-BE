@@ -129,6 +129,17 @@ export async function createStudentOrder(
       include: {
         items: true,
         statusHistory: true,
+        user: {
+          select: {
+            firstName: true,
+            middleName: true,
+            lastName: true,
+            studentNo: true,
+            campus: true,
+            college: true,
+            program: true,
+          },
+        },
       },
     });
 
@@ -143,7 +154,6 @@ export async function createStudentOrder(
     };
   });
 }
-
 
 export async function getStudentOrders(userId: string) {
   const orders = await prisma.order.findMany({

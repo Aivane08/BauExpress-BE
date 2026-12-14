@@ -1,13 +1,23 @@
 
 import type { RequestHandler } from "express";
+import fs from "node:fs";
+import path from "node:path";
+
+import { prisma } from "../config/database.js";
+
 import {
   createOrderSchema,
 } from "../validators/order.validator.js";
+
 import {
   createStudentOrder,
   getStudentOrders,
   OrderServiceError,
 } from "../services/order.service.js";
+
+import {
+  generateOrderSlipPdf,
+} from "../services/pdf.service.js";
 
 export const createOrder: RequestHandler = async (req, res) => {
   const validation = createOrderSchema.safeParse(req.body);
@@ -29,10 +39,49 @@ export const createOrder: RequestHandler = async (req, res) => {
       validation.data.items
     );
 
+    let orderSlipUrl: string | null = null;
+
+    try {
+      const filePath = await generateOrderSlipPdf({
+        ...order,
+        totalAmount: Number(order.totalAmount),
+        items: order.items.map((item) => ({
+          productName: item.productName,
+          size: item.size,
+          quantity: item.quantity,
+          unitPrice: Number(item.unitPrice),
+          subtotal: Number(item.subtotal),
+        })),
+        user: order.user,
+      });
+
+      orderSlipUrl = path
+        .relative(process.cwd(), filePath)
+        .replace(/\\/g, "/");
+
+      await prisma.order.update({
+        where: {
+          id: order.id,
+        },
+        data: {
+          orderSlipUrl,
+        },
+      });
+    } catch (pdfError) {
+      console.error("Order slip PDF generation error:", pdfError);
+    }
+
     res.status(201).json({
       success: true,
-      message: "Order placed successfully.",
-      data: { order },
+      message: orderSlipUrl
+        ? "Order placed and order slip generated successfully."
+        : "Order placed successfully, but the PDF could not be generated.",
+      data: {
+        order: {
+          ...order,
+          orderSlipUrl,
+        },
+      },
     });
   } catch (error) {
     if (error instanceof OrderServiceError) {
@@ -71,6 +120,101 @@ export const getMyOrders: RequestHandler = async (_req, res) => {
     res.status(500).json({
       success: false,
       message: "Unable to retrieve your orders.",
+    });
+  }
+};
+
+// Download the PDF slip belonging to the logged-in student
+export const downloadOrderSlip: RequestHandler = async (req, res) => {
+  try {
+    const user = res.locals.user;
+    const orderId = req.params.orderId;
+
+    if (typeof orderId !== "string" || !orderId.trim()) {
+    res.status(400).json({
+        success: false,
+        message: "Invalid order ID.",
+    });
+    return;
+    }
+
+    const order = await prisma.order.findFirst({
+      where: {
+        id: orderId,
+        userId: user.userId,
+      },
+      select: {
+        referenceNo: true,
+        orderSlipUrl: true,
+      },
+    });
+
+    if (!order) {
+      res.status(404).json({
+        success: false,
+        message: "Order not found.",
+      });
+      return;
+    }
+
+    if (!order.orderSlipUrl) {
+      res.status(404).json({
+        success: false,
+        message: "The PDF order slip is not available.",
+      });
+      return;
+    }
+
+    const slipDirectory = path.resolve(
+      process.cwd(),
+      "uploads",
+      "order-slips"
+    );
+
+    const filePath = path.resolve(
+      process.cwd(),
+      order.orderSlipUrl
+    );
+
+    // Prevent access to files outside the order-slips directory.
+    if (!filePath.startsWith(slipDirectory + path.sep)) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid order slip location.",
+      });
+      return;
+    }
+
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({
+        success: false,
+        message: "The PDF file could not be found.",
+      });
+      return;
+    }
+
+    res.download(
+      filePath,
+      `${order.referenceNo}.pdf`,
+      (error) => {
+        if (error) {
+          console.error("PDF download error:", error);
+
+          if (!res.headersSent) {
+            res.status(500).json({
+              success: false,
+              message: "Unable to download the order slip.",
+            });
+          }
+        }
+      }
+    );
+  } catch (error) {
+    console.error("Download order slip error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Unable to retrieve the PDF order slip.",
     });
   }
 };
