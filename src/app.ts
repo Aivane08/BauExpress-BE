@@ -2,9 +2,9 @@
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-
 import authRoutes from "./routes/auth.routes.js";
 import productRoutes from "./routes/product.routes.js";
+import orderRoutes from "./routes/order.routes.js";
 
 const app = express();
 
@@ -36,5 +36,8 @@ app.use("/api/auth", authRoutes);
 
 // Product routes
 app.use("/api/products", productRoutes);
+
+//Order routes
+app.use("/api/orders", orderRoutes);
 
 export default app;
