@@ -5,6 +5,7 @@ import {
 } from "../validators/order.validator.js";
 import {
   createStudentOrder,
+  getStudentOrders,
   OrderServiceError,
 } from "../services/order.service.js";
 
@@ -47,6 +48,29 @@ export const createOrder: RequestHandler = async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Unable to create your order. Please try again.",
+    });
+  }
+};
+
+export const getMyOrders: RequestHandler = async (_req, res) => {
+  try {
+    const user = res.locals.user;
+
+    const orders = await getStudentOrders(user.userId);
+
+    res.status(200).json({
+      success: true,
+      count: orders.length,
+      data: {
+        orders,
+      },
+    });
+  } catch (error) {
+    console.error("Get student orders error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Unable to retrieve your orders.",
     });
   }
 };
