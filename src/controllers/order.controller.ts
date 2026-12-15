@@ -1,5 +1,5 @@
 
-import type { RequestHandler } from "express";
+import type { Request, Response, RequestHandler } from "express";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -12,6 +12,8 @@ import {
 import {
   createStudentOrder,
   getStudentOrders,
+  getAllStaffOrders,
+  claimStaffOrder,
   OrderServiceError,
 } from "../services/order.service.js";
 
@@ -215,6 +217,71 @@ export const downloadOrderSlip: RequestHandler = async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Unable to retrieve the PDF order slip.",
+    });
+  }
+};
+
+export const getAllOrders: RequestHandler = async (_req, res) => {
+  try {
+    const orders = await getAllStaffOrders();
+
+    res.status(200).json({
+      success: true,
+      count: orders.length,
+      data: {
+        orders,
+      },
+    });
+  } catch (error) {
+    console.error("Get all staff orders error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve orders.",
+    });
+  }
+};
+
+export const claimOrder: RequestHandler = async (req, res) => {
+  try {
+    const orderId = req.params.orderId;
+
+    if (typeof orderId !== "string" || !orderId.trim()) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid order ID.",
+      });
+      return;
+    }
+
+    const staff = res.locals.user;
+
+    const result = await claimStaffOrder(
+      orderId,
+      staff.userId
+    );
+
+    res.status(200).json({
+      success: true,
+      message: "Order successfully marked as claimed.",
+      data: {
+        order: result,
+      },
+    });
+  } catch (error) {
+    if (error instanceof OrderServiceError) {
+      res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+      return;
+    }
+
+    console.error("Claim order error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Unable to claim this order. Please try again.",
     });
   }
 };

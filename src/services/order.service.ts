@@ -55,10 +55,9 @@ export async function createStudentOrder(
         );
       }
 
-      // Books use "Standard" on the frontend,
-      // while their database variant size is null.
-      const databaseSize =
-        item.size === "Standard" ? null : item.size;
+      
+      // Books database variant size is null.
+      const databaseSize = item.size;
 
       const variant = await tx.productVariant.findFirst({
         where: {
@@ -155,6 +154,7 @@ export async function createStudentOrder(
   });
 }
 
+
 export async function getStudentOrders(userId: string) {
   const orders = await prisma.order.findMany({
     where: {
@@ -162,6 +162,21 @@ export async function getStudentOrders(userId: string) {
     },
     include: {
       items: true,
+      payments: {
+        orderBy: {
+          submittedAt: "desc",
+        },
+        select: {
+          id: true,
+          orderId: true,
+          imageUrl: true,
+          status: true,
+          remarks: true,
+          orNo: true,
+          submittedAt: true,
+          reviewedAt: true,
+        },
+      },
     },
     orderBy: {
       createdAt: "desc",
@@ -177,4 +192,111 @@ export async function getStudentOrders(userId: string) {
       subtotal: Number(item.subtotal),
     })),
   }));
+}
+
+export async function getAllStaffOrders() {
+  const orders = await prisma.order.findMany({
+    include: {
+      user: {
+        select: {
+          id: true,
+          studentNo: true,
+          firstName: true,
+          middleName: true,
+          lastName: true,
+          email: true,
+          campus: true,
+          college: true,
+          program: true,
+          role: true,
+        },
+      },
+      items: true,
+      payments: {
+        orderBy: {
+          submittedAt: "desc",
+        },
+      },
+      statusHistory: {
+        orderBy: {
+          createdAt: "desc",
+        },
+      },
+    },
+    orderBy: {
+      createdAt: "desc",
+    },
+  });
+
+  return orders.map((order) => ({
+    ...order,
+    totalAmount: Number(order.totalAmount),
+    items: order.items.map((item) => ({
+      ...item,
+      unitPrice: Number(item.unitPrice),
+      subtotal: Number(item.subtotal),
+    })),
+  }));
+}
+
+export async function claimStaffOrder(
+  orderId: string,
+  staffId: string
+) {
+  return prisma.$transaction(async (tx) => {
+    const order = await tx.order.findUnique({
+      where: {
+        id: orderId,
+      },
+      select: {
+        id: true,
+        status: true,
+        referenceNo: true,
+      },
+    });
+
+    if (!order) {
+      throw new OrderServiceError("Order not found.", 404);
+    }
+
+    if (order.status !== OrderStatus.TO_CLAIM) {
+      throw new OrderServiceError(
+        "This order is not ready to be claimed.",
+        409
+      );
+    }
+
+    const updated = await tx.order.updateMany({
+      where: {
+        id: orderId,
+        status: OrderStatus.TO_CLAIM,
+      },
+      data: {
+        status: OrderStatus.CLAIMED,
+      },
+    });
+
+    if (updated.count !== 1) {
+      throw new OrderServiceError(
+        "This order has already been processed.",
+        409
+      );
+    }
+
+    await tx.orderStatusHistory.create({
+      data: {
+        orderId,
+        changedById: staffId,
+        oldStatus: OrderStatus.TO_CLAIM,
+        newStatus: OrderStatus.CLAIMED,
+        remarks: "Order claimed by student.",
+      },
+    });
+
+    return {
+      orderId: order.id,
+      referenceNo: order.referenceNo,
+      status: OrderStatus.CLAIMED,
+    };
+  });
 }

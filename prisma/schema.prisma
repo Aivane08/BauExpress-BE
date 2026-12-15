@@ -132,11 +132,12 @@ model PaymentSubmission {
   imageUrl     String
   status       PaymentStatus @default(PENDING)
   remarks      String?
+  orNo         String?
   reviewedById String?
   submittedAt  DateTime      @default(now())
   reviewedAt   DateTime?
 
-  order      Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  order      Order @relation(fields: [orderId], references: [id])
   reviewedBy User? @relation("PaymentReviewer", fields: [reviewedById], references: [id])
 }
 
