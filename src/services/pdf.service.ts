@@ -29,25 +29,15 @@ type PdfOrder = {
   };
 };
 
-export async function generateOrderSlipPdf(order: PdfOrder): Promise<string> {
-  const outputDirectory = path.join(
-    process.cwd(),
-    "uploads",
-    "order-slips"
-  );
-
-  await fs.promises.mkdir(outputDirectory, { recursive: true });
-
-  const fileName = `${order.referenceNo}.pdf`;
-  const filePath = path.join(outputDirectory, fileName);
-
+export async function generateOrderSlipPdf(order: PdfOrder): Promise<Buffer> {
+  
   const logoPath = path.join(
     process.cwd(),
     "assets",
     "rtu-logo.jpg"
   );
 
-  return new Promise((resolve, reject) => {
+  return new Promise<Buffer>((resolve, reject) => {
     const doc = new PDFDocument({
       size: "A4",
       margins: {
@@ -58,19 +48,21 @@ export async function generateOrderSlipPdf(order: PdfOrder): Promise<string> {
       },
     });
 
-    const writeStream = fs.createWriteStream(filePath);
+    const chunks: Buffer[] = [];
 
-    doc.pipe(writeStream);
+    doc.on("data", (chunk: Buffer) => {
+      chunks.push(Buffer.from(chunk));
+    });
 
-    writeStream.on("finish", () => resolve(filePath));
+    doc.on("end", () => {
+      resolve(Buffer.concat(chunks));
+    });
 
-    writeStream.on("error", (error) => {
+    doc.on("error", (error: Error) => {
       reject(error);
     });
 
-    doc.on("error", (error) => {
-      reject(error);
-    });
+    
 
     const navy = "#142D50";
     const gold = "#D9AD42";

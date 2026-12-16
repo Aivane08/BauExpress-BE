@@ -1,5 +1,5 @@
 
-import type { Request, Response, RequestHandler } from "express";
+import type { RequestHandler } from "express";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -20,6 +20,12 @@ import {
 import {
   generateOrderSlipPdf,
 } from "../services/pdf.service.js";
+
+import {
+  uploadStoredFile,
+  getStoredFile,
+  deleteStoredFile,
+} from "../services/storage.service.js";
 
 export const createOrder: RequestHandler = async (req, res) => {
   const validation = createOrderSchema.safeParse(req.body);
@@ -44,7 +50,7 @@ export const createOrder: RequestHandler = async (req, res) => {
     let orderSlipUrl: string | null = null;
 
     try {
-      const filePath = await generateOrderSlipPdf({
+      const pdfBuffer = await generateOrderSlipPdf({
         ...order,
         totalAmount: Number(order.totalAmount),
         items: order.items.map((item) => ({
@@ -57,18 +63,27 @@ export const createOrder: RequestHandler = async (req, res) => {
         user: order.user,
       });
 
-      orderSlipUrl = path
-        .relative(process.cwd(), filePath)
-        .replace(/\\/g, "/");
+      const uploadedKey = await uploadStoredFile(
+        pdfBuffer,
+        "application/pdf",
+        "order-slips"
+      );
 
-      await prisma.order.update({
-        where: {
-          id: order.id,
-        },
-        data: {
-          orderSlipUrl,
-        },
-      });
+      try {
+        await prisma.order.update({
+          where: {
+            id: order.id,
+          },
+          data: {
+            orderSlipUrl: uploadedKey,
+          },
+        });
+
+        orderSlipUrl = uploadedKey;
+      } catch (databaseError) {
+        await deleteStoredFile(uploadedKey);
+        throw databaseError;
+      }
     } catch (pdfError) {
       console.error("Order slip PDF generation error:", pdfError);
     }
@@ -126,18 +141,18 @@ export const getMyOrders: RequestHandler = async (_req, res) => {
   }
 };
 
-// Download the PDF slip belonging to the logged-in student
+// Download the PDF slip belonging to the logged-in student.
 export const downloadOrderSlip: RequestHandler = async (req, res) => {
   try {
     const user = res.locals.user;
     const orderId = req.params.orderId;
 
     if (typeof orderId !== "string" || !orderId.trim()) {
-    res.status(400).json({
+      res.status(400).json({
         success: false,
         message: "Invalid order ID.",
-    });
-    return;
+      });
+      return;
     }
 
     const order = await prisma.order.findFirst({
@@ -167,6 +182,35 @@ export const downloadOrderSlip: RequestHandler = async (req, res) => {
       return;
     }
 
+    // New PDFs stored in Supabase Storage.
+    if (order.orderSlipUrl.startsWith("order-slips/")) {
+      const storedFile = await getStoredFile(order.orderSlipUrl);
+
+      if (!storedFile.Body) {
+        res.status(404).json({
+          success: false,
+          message: "The PDF file could not be found.",
+        });
+        return;
+      }
+
+      const pdfBuffer = Buffer.from(
+        await storedFile.Body.transformToByteArray()
+      );
+
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${order.referenceNo}.pdf"`
+      );
+      res.setHeader("Content-Length", pdfBuffer.length);
+      res.setHeader("Cache-Control", "private, no-store");
+
+      res.status(200).send(pdfBuffer);
+      return;
+    }
+
+    // Legacy PDFs still stored on the local filesystem.
     const slipDirectory = path.resolve(
       process.cwd(),
       "uploads",
@@ -178,7 +222,6 @@ export const downloadOrderSlip: RequestHandler = async (req, res) => {
       order.orderSlipUrl
     );
 
-    // Prevent access to files outside the order-slips directory.
     if (!filePath.startsWith(slipDirectory + path.sep)) {
       res.status(400).json({
         success: false,
@@ -214,10 +257,12 @@ export const downloadOrderSlip: RequestHandler = async (req, res) => {
   } catch (error) {
     console.error("Download order slip error:", error);
 
-    res.status(500).json({
-      success: false,
-      message: "Unable to retrieve the PDF order slip.",
-    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve the PDF order slip.",
+      });
+    }
   }
 };
 

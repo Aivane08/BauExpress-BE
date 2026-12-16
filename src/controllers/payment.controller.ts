@@ -1,9 +1,19 @@
 
-import type {RequestHandler,ErrorRequestHandler,} from "express";
+import type {
+  RequestHandler,
+  ErrorRequestHandler,
+  Response,
+} from "express";
 import fs from "node:fs/promises";
 import path from "node:path";
 import multer from "multer";
 import { prisma } from "../config/database.js";
+
+import {
+  uploadStoredFile,
+  getStoredFile,
+  deleteStoredFile,
+} from "../services/storage.service.js";
 
 import {
   submitPaymentSlip,
@@ -12,6 +22,57 @@ import {
   PaymentServiceError,
 } from "../services/payment.service.js";
 
+class PaymentSlipNotFoundError extends Error {}
+
+class PaymentSlipAccessError extends Error {}
+
+async function sendPaymentSlip(
+  imageUrl: string,
+  res: Response
+): Promise<void> {
+  // New files are stored in Supabase Storage.
+  if (imageUrl.startsWith("payment-slips/")) {
+    const storedFile = await getStoredFile(imageUrl);
+
+    if (!storedFile.Body) {
+      throw new PaymentSlipNotFoundError();
+    }
+
+    const fileBuffer = await storedFile.Body.transformToByteArray();
+
+    res.setHeader(
+      "Content-Type",
+      storedFile.ContentType || "application/octet-stream"
+    );
+    res.setHeader("Cache-Control", "private, no-store");
+
+    res.send(Buffer.from(fileBuffer));
+    return;
+  }
+
+  // Older files remain accessible from the local uploads folder.
+  const uploadsRoot = path.resolve(
+    process.cwd(),
+    "uploads",
+    "payment-slips"
+  );
+
+  const imagePath = path.resolve(process.cwd(), imageUrl);
+  const relativePath = path.relative(uploadsRoot, imagePath);
+
+  if (
+    !relativePath ||
+    relativePath.startsWith("..") ||
+    path.isAbsolute(relativePath)
+  ) {
+    throw new PaymentSlipAccessError();
+  }
+
+  await fs.access(imagePath);
+  res.sendFile(imagePath);
+}
+
+// Student submits or replaces a payment slip.
 export const uploadStudentPaymentSlip: RequestHandler = async (
   req,
   res
@@ -26,13 +87,13 @@ export const uploadStudentPaymentSlip: RequestHandler = async (
     return;
   }
 
+  let objectKey: string | null = null;
+
   try {
     const user = res.locals.user;
     const orderId = req.params.orderId;
 
     if (typeof orderId !== "string" || !orderId.trim()) {
-      await fs.unlink(uploadedFile.path);
-
       res.status(400).json({
         success: false,
         message: "Invalid order ID.",
@@ -40,29 +101,39 @@ export const uploadStudentPaymentSlip: RequestHandler = async (
       return;
     }
 
-    const imageUrl = path
-      .relative(process.cwd(), uploadedFile.path)
-      .replace(/\\/g, "/");
+    // Upload the image to Supabase Storage.
+    objectKey = await uploadStoredFile(
+      uploadedFile.buffer,
+      uploadedFile.mimetype,
+      "payment-slips"
+    );
 
+    // Save the Supabase object key in the database.
     const submission = await submitPaymentSlip(
       orderId,
       user.userId,
-      imageUrl
+      objectKey
     );
 
     res.status(201).json({
       success: true,
-      message: "Payment slip uploaded successfully. Awaiting verification.",
+      message:
+        "Payment slip uploaded successfully. Awaiting verification.",
       data: {
         submission,
       },
     });
   } catch (error) {
-    // Remove the newly uploaded file if database submission fails.
-    try {
-      await fs.unlink(uploadedFile.path);
-    } catch {
-      // File may already have been removed.
+    // Remove the newly uploaded object if database submission fails.
+    if (objectKey) {
+      try {
+        await deleteStoredFile(objectKey);
+      } catch (deleteError) {
+        console.error(
+          "Failed to remove unused payment slip:",
+          deleteError
+        );
+      }
     }
 
     if (error instanceof PaymentServiceError) {
@@ -111,6 +182,7 @@ export const handlePaymentUploadError: ErrorRequestHandler = (
   next(error);
 };
 
+// BAO staff views a payment slip.
 export const viewStaffPaymentSlip: RequestHandler = async (
   req,
   res
@@ -129,7 +201,6 @@ export const viewStaffPaymentSlip: RequestHandler = async (
       return;
     }
 
-    // Confirm that this payment submission belongs to this order.
     const submission = await prisma.paymentSubmission.findFirst({
       where: {
         id: submissionId,
@@ -148,36 +219,25 @@ export const viewStaffPaymentSlip: RequestHandler = async (
       return;
     }
 
-    // Resolve the stored image path and restrict access to the uploads folder.
-    const uploadsRoot = path.resolve(process.cwd(), "uploads");
-    const imagePath = path.resolve(process.cwd(), submission.imageUrl);
-    const relativePath = path.relative(uploadsRoot, imagePath);
-
-    if (
-      relativePath.startsWith("..") ||
-      path.isAbsolute(relativePath)
-    ) {
-      res.status(403).json({
-        success: false,
-        message: "Invalid payment slip path.",
-      });
-      return;
-    }
-
-    // Check that the image actually exists.
-    await fs.access(imagePath);
-
-    // Send the image to the authenticated staff member.
-    res.sendFile(imagePath);
+    await sendPaymentSlip(submission.imageUrl, res);
   } catch (error) {
     if (
-      error instanceof Error &&
-      "code" in error &&
-      error.code === "ENOENT"
+      error instanceof PaymentSlipNotFoundError ||
+      (error instanceof Error && "code" in error &&
+        error.code === "ENOENT") ||
+      (error instanceof Error && error.name === "NoSuchKey")
     ) {
       res.status(404).json({
         success: false,
         message: "Payment slip image does not exist.",
+      });
+      return;
+    }
+
+    if (error instanceof PaymentSlipAccessError) {
+      res.status(403).json({
+        success: false,
+        message: "Invalid payment slip path.",
       });
       return;
     }
@@ -191,6 +251,7 @@ export const viewStaffPaymentSlip: RequestHandler = async (
   }
 };
 
+// Student views a payment slip belonging to their own order.
 export const viewStudentPaymentSlip: RequestHandler = async (
   req,
   res
@@ -210,7 +271,6 @@ export const viewStudentPaymentSlip: RequestHandler = async (
       return;
     }
 
-    // Find the payment submission and its associated order owner.
     const submission = await prisma.paymentSubmission.findFirst({
       where: {
         id: submissionId,
@@ -234,7 +294,7 @@ export const viewStudentPaymentSlip: RequestHandler = async (
       return;
     }
 
-    // Students may only view payment slips belonging to their own orders.
+    // Students may only view payment slips belonging to their orders.
     if (submission.order.userId !== student.userId) {
       res.status(403).json({
         success: false,
@@ -243,35 +303,25 @@ export const viewStudentPaymentSlip: RequestHandler = async (
       return;
     }
 
-    // Restrict the requested file to the backend uploads folder.
-    const uploadsRoot = path.resolve(process.cwd(), "uploads");
-    const imagePath = path.resolve(process.cwd(), submission.imageUrl);
-    const relativePath = path.relative(uploadsRoot, imagePath);
-
-    if (
-      !relativePath ||
-      relativePath.startsWith("..") ||
-      path.isAbsolute(relativePath)
-    ) {
-      res.status(403).json({
-        success: false,
-        message: "Invalid payment slip path.",
-      });
-      return;
-    }
-
-    await fs.access(imagePath);
-
-    res.sendFile(imagePath);
+    await sendPaymentSlip(submission.imageUrl, res);
   } catch (error) {
     if (
-      error instanceof Error &&
-      "code" in error &&
-      error.code === "ENOENT"
+      error instanceof PaymentSlipNotFoundError ||
+      (error instanceof Error && "code" in error &&
+        error.code === "ENOENT") ||
+      (error instanceof Error && error.name === "NoSuchKey")
     ) {
       res.status(404).json({
         success: false,
         message: "Payment slip image does not exist.",
+      });
+      return;
+    }
+
+    if (error instanceof PaymentSlipAccessError) {
+      res.status(403).json({
+        success: false,
+        message: "Invalid payment slip path.",
       });
       return;
     }
@@ -285,6 +335,7 @@ export const viewStudentPaymentSlip: RequestHandler = async (
   }
 };
 
+// BAO staff approves a payment.
 export const approveStaffPayment: RequestHandler = async (
   req,
   res
@@ -339,6 +390,7 @@ export const approveStaffPayment: RequestHandler = async (
   }
 };
 
+// BAO staff rejects a payment slip.
 export const rejectStaffPayment: RequestHandler = async (
   req,
   res
@@ -392,4 +444,3 @@ export const rejectStaffPayment: RequestHandler = async (
     });
   }
 };
-
